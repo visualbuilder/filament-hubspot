@@ -2,7 +2,7 @@
 
 All notable changes to `filament-hubspot` will be documented in this file.
 
-## 5.3.0 - Unreleased
+## 5.3.0 - 2026-12-08
 
 ### Added
 - Subscription statuses are read from the HubSpot v4 batch endpoint (`POST /communication-preferences/v4/statuses/batch/read`, channel EMAIL) by default, in batches of `status_batch_size` (NB-4041). Each status row gains `source` and `timestamp` (null with v3). v4 `UNSUBSCRIBED` is written as `NOT_SUBSCRIBED`, and `NOT_SPECIFIED` rows are dropped.
