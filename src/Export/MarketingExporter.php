@@ -50,6 +50,7 @@ class MarketingExporter
      * @return array<string, mixed> the manifest, plus `run_dir`
      *
      * @throws \InvalidArgumentException when `filament-hubspot.export.status_api` is not "v4" or "v3"
+     * @throws \RuntimeException when a non-empty v4 status response matches none of the addresses
      */
     public function export(
         string $disk,
