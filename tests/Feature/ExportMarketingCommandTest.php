@@ -22,6 +22,7 @@ use Illuminate\Support\Facades\Storage;
 use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
 use Visualbuilder\FilamentHubspot\Export\MarketingExporter;
 use Visualbuilder\FilamentHubspot\Export\SdkMarketingExportSource;
+use Visualbuilder\FilamentHubspot\Export\StatusApiRefusedException;
 use Visualbuilder\FilamentHubspot\Tests\Fixtures\FakeMarketingExportSource;
 
 beforeEach(function () {
@@ -79,7 +80,9 @@ it('writes every file and a manifest with correct counts into a timestamped run 
     expect($manifest['counts'])->toBe(['contacts' => 3, 'lists' => 2, 'memberships' => 3, 'statuses' => 2, 'spam_reports' => 1])
         ->and($manifest['preferences'])->toBe('exported')
         ->and($manifest['email_events'])->toBe('exported')
-        ->and($manifest['contact_properties'])->toContain('email', 'hs_email_optout', 'hs_email_hard_bounce_reason_enum')
+        ->and($manifest['contact_properties'])->toContain('email', 'hs_email_optout', 'hs_email_hard_bounce_reason_enum', 'company', 'jobtitle', 'hs_analytics_source_data_1')
+        ->and($manifest['status_api'])->toBe('v4')
+        ->and($manifest['status_api_fallback'])->toBeNull()
         ->and($manifest['files'])->toContain('manifest.json')
         ->and($manifest['exported_at'])->not->toBeEmpty();
 
@@ -284,4 +287,168 @@ it('maps a preference API error onto the status row', function () {
     $hubspot->shouldReceive('communicationPreferences')->andReturn($preferences);
 
     expect((new SdkMarketingExportSource($hubspot))->subscriptionStatuses('one@example.test'))->toBe(['statuses' => [], 'error' => '429']);
+});
+
+it('reads v4 statuses in batches and fills the definition name', function () {
+    config()->set('filament-hubspot.export.status_batch_size', 1);
+
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    $rows = hsxReadJsonl(hsxRunDir().'/subscription_statuses.jsonl');
+
+    expect($this->source->batchCalls)->toBe([['anna@example.test'], ['ben@example.test']])
+        ->and(array_column($rows, 'contact_id'))->toBe(['101', '102'])
+        ->and($rows[0]['statuses'][0])->toBe([
+            'id' => '1001', 'name' => 'Marketing Information', 'status' => 'SUBSCRIBED', 'legal_basis' => 'CONSENT_WITH_NOTICE',
+            'legal_basis_explanation' => null, 'source_of_status' => null, 'source' => 'SUBSCRIPTION_PREFERENCES_PAGE', 'timestamp' => '2025-02-20T10:00:00.000Z',
+        ]);
+});
+
+it('reads one address at a time with no dates when status_api is v3', function () {
+    config()->set('filament-hubspot.export.status_api', 'v3');
+
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    $dir = hsxRunDir();
+    $status = hsxReadJsonl("{$dir}/subscription_statuses.jsonl")[0]['statuses'][0];
+
+    expect($this->source->batchCalls)->toBe([])
+        ->and($status['source'])->toBeNull()
+        ->and($status['timestamp'])->toBeNull()
+        ->and($status['legal_basis'])->toBe('LEGITIMATE_INTEREST_CLIENT')
+        ->and(hsxReadJson("{$dir}/manifest.json")['status_api'])->toBe('v3');
+});
+
+it('stops before writing files when status_api is not v4 or v3', function () {
+    config()->set('filament-hubspot.export.status_api', 'v5');
+
+    $this->artisan('hubspot:export-marketing')
+        ->expectsOutputToContain('status_api must be "v4" or "v3"')
+        ->assertFailed();
+
+    expect(Storage::disk('exports')->directories('hubspot-exports'))->toBe([]);
+});
+
+it('maps a v4 batch response onto status rows by email', function () {
+    $body = json_encode(['results' => [[
+        'subscriberIdString' => 'One@Example.test',
+        'statuses' => [
+            ['channel' => 'EMAIL', 'subscriptionId' => 1001, 'status' => 'SUBSCRIBED', 'source' => 'SUBSCRIPTION_PREFERENCES_PAGE', 'legalBasis' => 'CONSENT_WITH_NOTICE', 'legalBasisExplanation' => 'Form', 'timestamp' => '2025-02-20T10:00:00.000Z'],
+            ['channel' => 'EMAIL', 'subscriptionId' => 1003, 'status' => 'UNSUBSCRIBED', 'source' => 'UNSUBSCRIBE_LINK', 'legalBasis' => null, 'legalBasisExplanation' => null, 'timestamp' => '2025-05-01T08:00:00.000Z'],
+            ['channel' => 'EMAIL', 'subscriptionId' => 1004, 'status' => 'NOT_SPECIFIED', 'source' => null, 'legalBasis' => null, 'legalBasisExplanation' => null, 'timestamp' => null],
+            ['channel' => 'SMS', 'subscriptionId' => 2001, 'status' => 'SUBSCRIBED', 'source' => null, 'legalBasis' => null, 'legalBasisExplanation' => null, 'timestamp' => null],
+        ],
+    ]]]);
+
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->with(Mockery::on(fn (array $o): bool => $o['method'] === 'POST'
+        && $o['path'] === '/communication-preferences/v4/statuses/batch/read'
+        && $o['qs'] === ['channel' => 'EMAIL']
+        && $o['body'] === ['inputs' => ['one@example.test', 'two@example.test']]))
+        ->andReturn(new Response(200, [], $body));
+
+    expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test', 'two@example.test']))->toBe([
+        'one@example.test' => ['statuses' => [
+            ['id' => '1001', 'name' => null, 'status' => 'SUBSCRIBED', 'legal_basis' => 'CONSENT_WITH_NOTICE', 'legal_basis_explanation' => 'Form', 'source_of_status' => null, 'source' => 'SUBSCRIPTION_PREFERENCES_PAGE', 'timestamp' => '2025-02-20T10:00:00.000Z'],
+            ['id' => '1003', 'name' => null, 'status' => 'NOT_SUBSCRIBED', 'legal_basis' => null, 'legal_basis_explanation' => null, 'source_of_status' => null, 'source' => 'UNSUBSCRIBE_LINK', 'timestamp' => '2025-05-01T08:00:00.000Z'],
+        ], 'error' => null],
+        'two@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
+    ]);
+});
+
+it('gives an address listed under errors or missing from a v4 response the invalid_response error', function () {
+    $body = json_encode([
+        'status' => 'COMPLETE',
+        'results' => [['subscriberIdString' => 'one@example.test', 'statuses' => []]],
+        'errors' => [['status' => 'error', 'category' => 'VALIDATION_ERROR', 'message' => 'Invalid email', 'context' => ['subscriberIdString' => ['two@example.test']]]],
+    ]);
+
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->andReturn(new Response(200, [], $body));
+
+    expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test', 'two@example.test', 'three@example.test']))->toBe([
+        'one@example.test' => ['statuses' => [], 'error' => null],
+        'two@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
+        'three@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
+    ]);
+});
+
+it('gives every address the invalid_response error when a v4 response has no results', function () {
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->andReturn(new Response(200, [], json_encode(['status' => 'COMPLETE'])));
+
+    expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test']))->toBe([
+        'one@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
+    ]);
+});
+
+it('writes the invalid_response error for an address the batch source leaves out', function () {
+    $this->source->batchOmits = ['ben@example.test'];
+
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    $rows = collect(hsxReadJsonl(hsxRunDir().'/subscription_statuses.jsonl'))->keyBy('contact_id');
+
+    expect($rows['101']['error'])->toBeNull()
+        ->and($rows['101']['statuses'])->toHaveCount(1)
+        ->and($rows['102']['error'])->toBe('invalid_response')
+        ->and($rows['102']['statuses'])->toBe([]);
+});
+
+it('gives every address in a failed batch the status code', function () {
+    $request = new Request('POST', '/x');
+
+    foreach ([
+        '429' => new ClientException('rate limited', $request, new Response(429)),
+        '503' => new ServerException('down', $request, new Response(503)),
+    ] as $code => $exception) {
+        $hubspot = Mockery::mock(Discovery::class);
+        $hubspot->shouldReceive('apiRequest')->once()->andThrow($exception);
+
+        expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test', 'two@example.test']))->toBe([
+            'one@example.test' => ['statuses' => [], 'error' => (string) $code],
+            'two@example.test' => ['statuses' => [], 'error' => (string) $code],
+        ]);
+    }
+});
+
+it('raises StatusApiRefusedException when HubSpot refuses the v4 endpoint', function () {
+    foreach ([403, 401] as $code) {
+        $hubspot = Mockery::mock(Discovery::class);
+        $hubspot->shouldReceive('apiRequest')->once()->andThrow(new ClientException('refused', new Request('POST', '/x'), new Response($code)));
+
+        expect(fn () => (new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test']))
+            ->toThrow(StatusApiRefusedException::class, "HubSpot refused the v4 subscription status API (HTTP {$code}).");
+    }
+});
+
+it('stops when a v4 response matches none of the addresses', function () {
+    $body = json_encode(['results' => [['subscriberIdString' => 'other@example.test', 'statuses' => []]]]);
+
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->andReturn(new Response(200, [], $body));
+
+    expect(fn () => (new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test']))
+        ->toThrow(RuntimeException::class, 'matched none of the 1 inputs');
+});
+
+it('falls back to v3 for the whole run when v4 is refused', function () {
+    $this->source->batchRefusedWith = 403;
+
+    $this->artisan('hubspot:export-marketing')
+        ->expectsOutputToContain('reading statuses with v3 for the whole run')
+        ->expectsOutputToContain('v4 subscription status API refused (HTTP 403); statuses were read with v3')
+        ->assertSuccessful();
+
+    $dir = hsxRunDir();
+    $manifest = hsxReadJson("{$dir}/manifest.json");
+    $status = hsxReadJsonl("{$dir}/subscription_statuses.jsonl")[0]['statuses'][0];
+
+    expect($this->source->batchCalls)->toBe([['anna@example.test', 'ben@example.test']])
+        ->and($manifest['status_api'])->toBe('v3')
+        ->and($manifest['status_api_fallback'])->toBe('HTTP 403')
+        ->and($manifest['counts']['statuses'])->toBe(2)
+        ->and($status['legal_basis'])->toBe('LEGITIMATE_INTEREST_CLIENT')
+        ->and($status['source'])->toBeNull()
+        ->and($status['timestamp'])->toBeNull();
 });

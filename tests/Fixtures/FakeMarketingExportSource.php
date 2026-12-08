@@ -6,6 +6,7 @@ namespace Visualbuilder\FilamentHubspot\Tests\Fixtures;
 
 use RuntimeException;
 use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
+use Visualbuilder\FilamentHubspot\Export\StatusApiRefusedException;
 
 /**
  * In-memory export source with fake data only (@example.test addresses).
@@ -18,6 +19,14 @@ class FakeMarketingExportSource implements MarketingExportSource
 
     /** @var list<string> */
     public array $requestedProperties = [];
+
+    /** @var list<list<string>> */
+    public array $batchCalls = [];
+
+    public ?int $batchRefusedWith = null;
+
+    /** @var list<string> addresses the batch read leaves out of its result */
+    public array $batchOmits = [];
 
     public function subscriptionDefinitions(): array
     {
@@ -67,10 +76,35 @@ class FakeMarketingExportSource implements MarketingExportSource
 
         return [
             'statuses' => [
-                ['id' => '1001', 'name' => 'Marketing Information', 'status' => 'SUBSCRIBED', 'legal_basis' => 'LEGITIMATE_INTEREST_CLIENT', 'legal_basis_explanation' => null, 'source_of_status' => 'PORTAL_WIDE_STATUS'],
+                ['id' => '1001', 'name' => 'Marketing Information', 'status' => 'SUBSCRIBED', 'legal_basis' => 'LEGITIMATE_INTEREST_CLIENT', 'legal_basis_explanation' => null, 'source_of_status' => 'PORTAL_WIDE_STATUS', 'source' => null, 'timestamp' => null],
             ],
             'error' => null,
         ];
+    }
+
+    public function subscriptionStatusesBatch(array $emails): array
+    {
+        if ($this->statusesThrow) {
+            throw new RuntimeException('status API exploded');
+        }
+
+        $this->batchCalls[] = $emails;
+
+        if ($this->batchRefusedWith !== null) {
+            throw new StatusApiRefusedException($this->batchRefusedWith);
+        }
+
+        $rows = [];
+        foreach (array_diff($emails, $this->batchOmits) as $email) {
+            $rows[strtolower(trim($email))] = [
+                'statuses' => [
+                    ['id' => '1001', 'name' => null, 'status' => 'SUBSCRIBED', 'legal_basis' => 'CONSENT_WITH_NOTICE', 'legal_basis_explanation' => null, 'source_of_status' => null, 'source' => 'SUBSCRIPTION_PREFERENCES_PAGE', 'timestamp' => '2025-02-20T10:00:00.000Z'],
+                ],
+                'error' => null,
+            ];
+        }
+
+        return $rows;
     }
 
     public function spamReportEvents(): ?iterable

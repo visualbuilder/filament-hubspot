@@ -294,9 +294,9 @@ describe('Package Structure Analysis', function () {
             $totalLines += count(file($file));
         }
 
-        // Package should be under 1000 lines (currently ~889)
-        expect($totalLines)->toBeLessThan(1000)
-            ->and(count($files))->toBeLessThan(15);
+        // Package should stay small (about 1,190 lines in 13 files after the v4 batch subscription reader, NB-4041)
+        expect($totalLines)->toBeLessThan(1500)
+            ->and(count($files))->toBeLessThan(20);
     })->note('Simple packages have lower migration risk');
 
     it('primary functionality is laravel not filament', function () {

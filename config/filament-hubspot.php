@@ -135,7 +135,11 @@ return [
             'email', 'firstname', 'lastname', 'createdate', 'lastmodifieddate',
             'lifecyclestage', 'hs_analytics_source', 'hs_legal_basis',
             'hs_email_optout', 'hs_email_hard_bounce_reason_enum',
+            'company', 'jobtitle', 'hs_analytics_source_data_1',
         ],
+        // v4: batch reads with per-preference dates; v3: one getEmailStatus call per address and no dates.
+        'status_api'        => env('HUBSPOT_EXPORT_STATUS_API', 'v4'),
+        'status_batch_size' => 100,
     ],
 
 ];

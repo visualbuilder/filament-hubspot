@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Visualbuilder\FilamentHubspot\Contracts;
 
+use RuntimeException;
+use Visualbuilder\FilamentHubspot\Export\StatusApiRefusedException;
+
 /**
  * Read-only access to the HubSpot marketing data the exporter writes out.
  *
@@ -12,6 +15,9 @@ namespace Visualbuilder\FilamentHubspot\Contracts;
  */
 interface MarketingExportSource
 {
+    /** `error` for a batch input the v4 response did not answer. */
+    public const ERROR_INVALID_RESPONSE = 'invalid_response';
+
     /**
      * @return list<array{id: string, name: string, description: ?string, purpose: ?string, communication_method: ?string, is_active: bool, is_internal: bool}>
      */
@@ -38,12 +44,35 @@ interface MarketingExportSource
     public function contacts(array $properties): iterable;
 
     /**
-     * One API call per address. A failed call is reported in `error`
+     * v3: one API call per address, with no per-preference dates (`source`
+     * and `timestamp` are always null). A failed call is reported in `error`
      * (the HTTP status code as a string) with an empty status list.
      *
-     * @return array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string}>, error: ?string}
+     * `status` is always `SUBSCRIBED` or `NOT_SUBSCRIBED`, for both APIs.
+     *
+     * @return array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>, error: ?string}
      */
     public function subscriptionStatuses(string $email): array;
+
+    /**
+     * v4 batch read (channel EMAIL). Keys are the inputs lower-cased and trimmed.
+     * An input missing from `results` (for example one listed only under
+     * `errors`) gets an empty status list and the error
+     * `ERROR_INVALID_RESPONSE`, so a reader treats its preferences as unknown.
+     * An HTTP 4xx or 5xx response other than 401 or 403 gives every input the
+     * status code as `error`;
+     * a transport error (no response) is rethrown.
+     *
+     * v4 `UNSUBSCRIBED` is returned as `NOT_SUBSCRIBED`, and `NOT_SPECIFIED`
+     * rows are dropped, so both APIs write the same row shape.
+     *
+     * @param  list<string>  $emails
+     * @return array<string, array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>, error: ?string}>
+     *
+     * @throws StatusApiRefusedException when HubSpot refuses the endpoint (HTTP 401 or 403)
+     * @throws RuntimeException when a non-empty response matches none of the inputs
+     */
+    public function subscriptionStatusesBatch(array $emails): array;
 
     /**
      * Raw SPAMREPORT email events. Null means the endpoint is unavailable
