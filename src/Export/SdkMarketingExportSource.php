@@ -206,8 +206,8 @@ class SdkMarketingExportSource implements MarketingExportSource
     }
 
     /**
-     * EMAIL-channel SUBSCRIBED and UNSUBSCRIBED statuses in the v3 row shape;
-     * NOT_SPECIFIED and any other value are dropped.
+     * SUBSCRIBED and UNSUBSCRIBED statuses on the EMAIL channel, or with no
+     * channel, in the v3 row shape; NOT_SPECIFIED and any other value are dropped.
      *
      * @param  array<int, mixed>  $statuses
      * @return list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>

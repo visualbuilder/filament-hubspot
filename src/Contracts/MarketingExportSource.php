@@ -59,7 +59,8 @@ interface MarketingExportSource
      * An input HubSpot returns no result for (missing from `results`, or listed
      * under `errors`) gets an empty status list and the error
      * `ERROR_INVALID_RESPONSE`, so a reader treats its preferences as unknown.
-     * A failed call gives every input in the batch the HTTP status code as `error`.
+     * An HTTP 4xx or 5xx response gives every input the status code as `error`;
+     * a transport error (no response) is rethrown.
      *
      * v4 `UNSUBSCRIBED` is returned as `NOT_SUBSCRIBED`, and `NOT_SPECIFIED`
      * rows are dropped, so both APIs write the same row shape.
