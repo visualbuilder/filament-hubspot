@@ -15,6 +15,8 @@ use HubSpot\Client\Crm\Lists\Model\JoinTimeAndRecordId;
 use HubSpot\Client\Crm\Lists\Model\ListSearchRequest;
 use HubSpot\Client\Crm\Lists\Model\PublicObjectListSearchResult;
 use HubSpot\Discovery\Discovery;
+use Illuminate\Support\Str;
+use RuntimeException;
 use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
 
 /**
@@ -142,11 +144,105 @@ class SdkMarketingExportSource implements MarketingExportSource
                     'legal_basis' => $status->getLegalBasis(),
                     'legal_basis_explanation' => $status->getLegalBasisExplanation(),
                     'source_of_status' => $status->getSourceOfStatus(),
+                    'source' => null,
+                    'timestamp' => null,
                 ],
                 $response->getSubscriptionStatuses() ?? [],
             )),
             'error' => null,
         ];
+    }
+
+    public function subscriptionStatusesBatch(array $emails): array
+    {
+        $keys = array_values(array_unique(array_map(
+            fn (string $email): string => Str::lower(trim($email)),
+            $emails,
+        )));
+
+        try {
+            // The SDK (13.x) has v3 only; the same Guzzle client carries the retry middleware.
+            $response = $this->hubspot->apiRequest([
+                'method' => 'POST',
+                'path' => '/communication-preferences/v4/statuses/batch/read',
+                'qs' => ['channel' => 'EMAIL'],
+                'body' => ['inputs' => array_values($emails)],
+            ]);
+        } catch (ClientException|ServerException $e) {
+            $code = $e->getResponse()->getStatusCode();
+
+            if ($code === 401 || $code === 403) {
+                throw new StatusApiRefusedException($code);
+            }
+
+            return array_fill_keys($keys, ['statuses' => [], 'error' => (string) $code]);
+        }
+
+        $decoded = json_decode((string) $response->getBody(), true);
+        $results = is_array($decoded) && is_array($decoded['results'] ?? null) ? $decoded['results'] : [];
+
+        $byEmail = [];
+        foreach ($results as $result) {
+            if (is_array($result)) {
+                $byEmail[Str::lower(trim((string) ($result['subscriberIdString'] ?? '')))] = $result;
+            }
+        }
+
+        if ($byEmail !== [] && array_intersect_key($byEmail, array_flip($keys)) === []) {
+            throw new RuntimeException('HubSpot v4 status response matched none of the '.count($emails).' inputs.');
+        }
+
+        $rows = [];
+        foreach ($keys as $key) {
+            $rows[$key] = [
+                'statuses' => isset($byEmail[$key]) ? $this->v4StatusRows((array) ($byEmail[$key]['statuses'] ?? [])) : [],
+                'error' => null,
+            ];
+        }
+
+        return $rows;
+    }
+
+    /**
+     * EMAIL-channel SUBSCRIBED and UNSUBSCRIBED statuses in the v3 row shape;
+     * NOT_SPECIFIED and any other value are dropped.
+     *
+     * @param  array<int, mixed>  $statuses
+     * @return list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>
+     */
+    protected function v4StatusRows(array $statuses): array
+    {
+        $rows = [];
+
+        foreach ($statuses as $status) {
+            if (! is_array($status)) {
+                continue;
+            }
+
+            $channel = $status['channel'] ?? null;
+            $mapped = match ($status['status'] ?? null) {
+                'SUBSCRIBED' => 'SUBSCRIBED',
+                'UNSUBSCRIBED' => 'NOT_SUBSCRIBED',
+                default => null,
+            };
+
+            if ($mapped === null || ($channel !== null && $channel !== 'EMAIL')) {
+                continue;
+            }
+
+            $rows[] = [
+                'id' => (string) ($status['subscriptionId'] ?? ''),
+                'name' => null,
+                'status' => $mapped,
+                'legal_basis' => $status['legalBasis'] ?? null,
+                'legal_basis_explanation' => $status['legalBasisExplanation'] ?? null,
+                'source_of_status' => null,
+                'source' => $status['source'] ?? null,
+                'timestamp' => $status['timestamp'] ?? null,
+            ];
+        }
+
+        return $rows;
     }
 
     public function spamReportEvents(): ?iterable
@@ -160,7 +256,7 @@ class SdkMarketingExportSource implements MarketingExportSource
             return null;
         } catch (ServerException $e) {
             // Logged, then treated as unavailable: failing here would throw away the
-            // slow per-contact status loop that has already completed.
+            // subscription statuses that have already been read.
             report($e);
 
             return null;

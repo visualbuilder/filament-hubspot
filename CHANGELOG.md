@@ -2,6 +2,18 @@
 
 All notable changes to `filament-hubspot` will be documented in this file.
 
+## 5.3.0 - Unreleased
+
+### Added
+- Subscription statuses are read from the HubSpot v4 batch endpoint (`POST /communication-preferences/v4/statuses/batch/read`, channel EMAIL) by default, in batches of `status_batch_size` (NB-4041). Each status row gains `source` and `timestamp` (null with v3). v4 `UNSUBSCRIBED` is written as `NOT_SUBSCRIBED`, and `NOT_SPECIFIED` rows are dropped.
+- New contract method `MarketingExportSource::subscriptionStatusesBatch()`. Custom sources must implement it.
+- New config keys `export.status_api` (`v4` or `v3`, env `HUBSPOT_EXPORT_STATUS_API`) and `export.status_batch_size` (default 100).
+- The manifest records `status_api` and `status_api_fallback`.
+- `company`, `jobtitle` and `hs_analytics_source_data_1` are default contact properties.
+
+### Changed
+- When HubSpot refuses the v4 endpoint (HTTP 401 or 403), the export reads every status with v3 for the whole run and prints a warning.
+
 ## 5.2.0 - 2026-10-15
 
 ### Added

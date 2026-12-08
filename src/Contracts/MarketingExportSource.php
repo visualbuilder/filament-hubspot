@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Visualbuilder\FilamentHubspot\Contracts;
 
+use RuntimeException;
+use Visualbuilder\FilamentHubspot\Export\StatusApiRefusedException;
+
 /**
  * Read-only access to the HubSpot marketing data the exporter writes out.
  *
@@ -38,12 +41,31 @@ interface MarketingExportSource
     public function contacts(array $properties): iterable;
 
     /**
-     * One API call per address. A failed call is reported in `error`
+     * v3: one API call per address, with no per-preference dates (`source`
+     * and `timestamp` are always null). A failed call is reported in `error`
      * (the HTTP status code as a string) with an empty status list.
      *
-     * @return array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string}>, error: ?string}
+     * `status` is always `SUBSCRIBED` or `NOT_SUBSCRIBED`, for both APIs.
+     *
+     * @return array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>, error: ?string}
      */
     public function subscriptionStatuses(string $email): array;
+
+    /**
+     * v4 batch read (channel EMAIL). Keys are the inputs lower-cased and trimmed.
+     * An input HubSpot returns no result for gets an empty status list and no error.
+     * A failed call gives every input in the batch the HTTP status code as `error`.
+     *
+     * v4 `UNSUBSCRIBED` is returned as `NOT_SUBSCRIBED`, and `NOT_SPECIFIED`
+     * rows are dropped, so both APIs write the same row shape.
+     *
+     * @param  list<string>  $emails
+     * @return array<string, array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>, error: ?string}>
+     *
+     * @throws StatusApiRefusedException when HubSpot refuses the endpoint (HTTP 401 or 403)
+     * @throws RuntimeException when a non-empty response matches none of the inputs
+     */
+    public function subscriptionStatusesBatch(array $emails): array;
 
     /**
      * Raw SPAMREPORT email events. Null means the endpoint is unavailable

@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Visualbuilder\FilamentHubspot\Export;
 
 use Composer\InstalledVersions;
+use Generator;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+use InvalidArgumentException;
 use RuntimeException;
 use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
 
@@ -14,9 +17,10 @@ use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
  * Writes a HubSpot marketing export (contacts, lists, memberships,
  * subscription preferences and spam reports) to a filesystem disk.
  *
- * Files are written in a fixed order so a failure in the slow per-email
- * status loop never loses the bulk data already on the disk. The manifest
- * is written last; a run directory without one is incomplete.
+ * Files are written in a fixed order so a failure while reading the
+ * subscription statuses (v4 batches, or v3 one call per address) never loses
+ * the bulk data already on the disk. The manifest is written last; a run
+ * directory without one is incomplete.
  */
 class MarketingExporter
 {
@@ -53,6 +57,12 @@ class MarketingExporter
         array $extraProperties = [],
         ?callable $progress = null,
     ): array {
+        $api = config('filament-hubspot.export.status_api', 'v4');
+
+        if ($api !== 'v4' && $api !== 'v3') {
+            throw new InvalidArgumentException('filament-hubspot.export.status_api must be "v4" or "v3".');
+        }
+
         $startedAt = now();
         $runDir = rtrim($directory, '/').'/hubspot-'.$startedAt->format('Y-m-d-His');
         $filesystem = Storage::disk($disk);
@@ -106,21 +116,28 @@ class MarketingExporter
         $files[] = self::FILE_CONTACTS;
         $progressLine($counts['contacts'].' contacts');
 
-        // 5. Subscription statuses, one API call per address.
+        // 5. Subscription statuses: v4 in batches, or v3 one API call per address.
+        //    A v4 refusal (HTTP 401 or 403) re-reads every status with v3; writeJsonl()
+        //    writes nothing until its generator finishes, so no partial file is left.
         $preferences = 'skipped';
+        $statusApiUsed = $api;
+        $statusApiFallback = null;
         if ($withPreferences) {
-            $counts['statuses'] = $this->writeJsonl($filesystem, $disk, "{$runDir}/".self::FILE_STATUSES, (function () use ($emails) {
-                foreach ($emails as $contactId => $email) {
-                    $result = $this->source->subscriptionStatuses($email);
+            $statusesPath = "{$runDir}/".self::FILE_STATUSES;
 
-                    yield [
-                        'contact_id' => (string) $contactId,
-                        'email' => $email,
-                        'statuses' => $result['statuses'],
-                        'error' => $result['error'],
-                    ];
+            if ($api === 'v4') {
+                try {
+                    $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v4StatusRows($emails, $definitions));
+                } catch (StatusApiRefusedException $e) {
+                    $statusApiUsed = 'v3';
+                    $statusApiFallback = 'HTTP '.$e->statusCode;
+                    $progressLine("v4 subscription status API refused ({$statusApiFallback}); reading statuses with v3 for the whole run");
+                    $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v3StatusRows($emails));
                 }
-            })());
+            } else {
+                $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v3StatusRows($emails));
+            }
+
             $files[] = self::FILE_STATUSES;
             $preferences = 'exported';
             $progressLine($counts['statuses'].' subscription statuses');
@@ -172,12 +189,68 @@ class MarketingExporter
             'contact_properties' => $properties,
             'counts' => $counts,
             'preferences' => $preferences,
+            'status_api' => $withPreferences ? $statusApiUsed : null,
+            'status_api_fallback' => $withPreferences ? $statusApiFallback : null,
             'email_events' => $emailEvents,
             'files' => [...$files, self::FILE_MANIFEST],
         ];
         $this->putJson($filesystem, $disk, "{$runDir}/".self::FILE_MANIFEST, $manifest);
 
         return $manifest + ['run_dir' => $runDir];
+    }
+
+    /**
+     * v3: one getEmailStatus call per address, no per-preference dates.
+     *
+     * @param  array<string, string>  $emails  contact_id => email
+     * @return Generator<int, array{contact_id: string, email: string, statuses: list<array<string, mixed>>, error: ?string}>
+     */
+    protected function v3StatusRows(array $emails): Generator
+    {
+        foreach ($emails as $contactId => $email) {
+            $result = $this->source->subscriptionStatuses($email);
+
+            yield [
+                'contact_id' => (string) $contactId,
+                'email' => $email,
+                'statuses' => $result['statuses'],
+                'error' => $result['error'],
+            ];
+        }
+    }
+
+    /**
+     * v4: one batch read per `status_batch_size` addresses, rows in contact
+     * order, each status named from the subscription definitions.
+     *
+     * @param  array<string, string>  $emails  contact_id => email
+     * @param  list<array{id: string, name: string}>  $definitions
+     * @return Generator<int, array{contact_id: string, email: string, statuses: list<array<string, mixed>>, error: ?string}>
+     *
+     * @throws StatusApiRefusedException when HubSpot refuses the v4 endpoint
+     */
+    protected function v4StatusRows(array $emails, array $definitions): Generator
+    {
+        $names = array_column($definitions, 'name', 'id');
+        $batchSize = max(1, (int) config('filament-hubspot.export.status_batch_size', 100));
+
+        foreach (array_chunk($emails, $batchSize, true) as $chunk) {
+            $results = $this->source->subscriptionStatusesBatch(array_values($chunk));
+
+            foreach ($chunk as $contactId => $email) {
+                $result = $results[Str::lower(trim($email))] ?? ['statuses' => [], 'error' => null];
+
+                yield [
+                    'contact_id' => (string) $contactId,
+                    'email' => $email,
+                    'statuses' => array_map(
+                        fn (array $status): array => array_replace($status, ['name' => $names[$status['id']] ?? null]),
+                        $result['statuses'],
+                    ),
+                    'error' => $result['error'],
+                ];
+            }
+        }
     }
 
     protected function putJson(Filesystem $filesystem, string $disk, string $path, array $data): void

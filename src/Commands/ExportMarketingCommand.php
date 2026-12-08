@@ -13,7 +13,7 @@ class ExportMarketingCommand extends Command
     public $signature = 'hubspot:export-marketing
         {--disk= : Filesystem disk (default filament-hubspot.export.disk)}
         {--dir= : Base directory (default filament-hubspot.export.directory)}
-        {--skip-preferences : Do not call the per-email subscription status API}
+        {--skip-preferences : Do not read the subscription status API}
         {--skip-events : Do not export spam-report email events}
         {--property=* : Extra contact properties to export}';
 
@@ -50,6 +50,10 @@ class ExportMarketingCommand extends Command
 
         if ($manifest['email_events'] === 'unavailable') {
             $this->warn('Spam-report events endpoint unavailable; complaints will import as unsubscribes via hs_email_optout');
+        }
+
+        if (($manifest['status_api_fallback'] ?? null) !== null) {
+            $this->warn("v4 subscription status API refused ({$manifest['status_api_fallback']}); statuses were read with v3, so they carry no per-preference dates");
         }
 
         $this->info("Export written to disk \"{$disk}\" at {$manifest['run_dir']}");

@@ -178,14 +178,14 @@ Exports everything a marketing platform needs before a HubSpot account is switch
 ```bash
 php artisan hubspot:export-marketing
 php artisan hubspot:export-marketing --disk=s3_system --dir=imports/hubspot --skip-preferences
-php artisan hubspot:export-marketing --property=company --property=jobtitle
+php artisan hubspot:export-marketing --property=hs_lead_status
 ```
 
 | Option | Purpose |
 |---|---|
 | `--disk` | Filesystem disk (default `filament-hubspot.export.disk`) |
 | `--dir` | Base directory on that disk (default `filament-hubspot.export.directory`) |
-| `--skip-preferences` | Do not call the per-email subscription status API |
+| `--skip-preferences` | Do not read the subscription status API |
 | `--skip-events` | Do not export spam-report email events |
 | `--property=*` | Extra contact properties on top of `filament-hubspot.export.contact_properties` |
 
@@ -197,16 +197,19 @@ Each run writes a new directory `hubspot-YYYY-MM-DD-HHMMSS` under the base direc
 | `lists.json` | JSON array | Contact lists (`list_id`, `name`, `object_type_id`, `processing_type`, `created_at`, `updated_at`) |
 | `list_memberships.jsonl` | JSON lines | One row per membership (`list_id`, `record_id`, `membership_timestamp`) |
 | `contacts.jsonl` | JSON lines | One row per contact (`id`, `archived`, `created_at`, `updated_at`, `properties`) |
-| `subscription_statuses.jsonl` | JSON lines | One row per contact with an email (`contact_id`, `email`, `statuses`, `error`) |
+| `subscription_statuses.jsonl` | JSON lines | One row per contact with an email (`contact_id`, `email`, `statuses`, `error`). Each status has `id`, `name`, `status` (`SUBSCRIBED` or `NOT_SUBSCRIBED`), `legal_basis`, `legal_basis_explanation`, `source_of_status`, `source` and `timestamp`. `source` and `timestamp` come from v4 only and are null when the statuses were read with v3 |
 | `email_events.jsonl` | JSON lines | Raw `SPAMREPORT` events, when the endpoint is available |
 | `mapping.template.json` | JSON | Every list and subscription type with `"action": "skip"`, for the importer's mapping file |
-| `manifest.json` | JSON | `exported_at`, `package_version`, `contact_properties`, `counts`, `preferences`, `email_events`, `files`. Written last: a directory without it is incomplete |
+| `manifest.json` | JSON | `exported_at`, `package_version`, `contact_properties`, `counts`, `preferences`, `status_api` (`v4`, `v3`, or null when preferences were skipped), `status_api_fallback` (null, `HTTP 401` or `HTTP 403`), `email_events`, `files`. Written last: a directory without it is incomplete |
 
 Things to know:
 
-- The private app needs the scopes `crm.objects.contacts.read`, `crm.lists.read`, `communication_preferences.read`, and `content` for the email events endpoint.
+- The private app needs the scopes `crm.objects.contacts.read`, `crm.lists.read`, `communication_preferences.read`, and `content` for the email events endpoint. With `status_api` `v4` it also needs `communication_preferences.statuses.batch.read`, which HubSpot lists for Marketing Hub Enterprise only.
 - Archived (deleted) HubSpot contacts are not exported.
-- The preference export makes one API call per contact with an email. At the private-app rate limit that is roughly 10 contacts per second; run once with `--skip-preferences` to get the contact count and estimate the full run.
+- The default contact properties include `company`, `jobtitle` and `hs_analytics_source_data_1`.
+- `filament-hubspot.export.status_api` (env `HUBSPOT_EXPORT_STATUS_API`, default `v4`) selects the subscription status API. `v4` reads `POST /communication-preferences/v4/statuses/batch/read` (channel EMAIL) in batches of `filament-hubspot.export.status_batch_size` addresses (default 100) and returns a `source` and `timestamp` per preference. `v3` makes one `getEmailStatus` call per address and returns no dates. Any other value stops the export before it writes a file.
+- When the v4 endpoint answers 401 or 403, the export reads every status with v3 for the whole run, prints a warning and sets `manifest.status_api_fallback`. Any other v4 failure gives the batch's addresses the HTTP status code as `error`.
+- With v3, the preference export makes one API call per contact with an email. At the private-app rate limit that is roughly 10 contacts per second; run once with `--skip-preferences` to get the contact count and estimate the full run. With v4, it makes one call per `status_batch_size` contacts.
 - If the spam-report endpoint is unavailable for the account, `manifest.email_events` is `unavailable` and the command prints a warning. Complaints then rely on the `hs_email_optout` property.
 - Rate limiting uses the retry middleware configured under `retry`.
 
