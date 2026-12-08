@@ -56,10 +56,11 @@ interface MarketingExportSource
 
     /**
      * v4 batch read (channel EMAIL). Keys are the inputs lower-cased and trimmed.
-     * An input HubSpot returns no result for (missing from `results`, or listed
-     * under `errors`) gets an empty status list and the error
+     * An input missing from `results` (for example one listed only under
+     * `errors`) gets an empty status list and the error
      * `ERROR_INVALID_RESPONSE`, so a reader treats its preferences as unknown.
-     * An HTTP 4xx or 5xx response gives every input the status code as `error`;
+     * An HTTP 4xx or 5xx response other than 401 or 403 gives every input the
+     * status code as `error`;
      * a transport error (no response) is rethrown.
      *
      * v4 `UNSUBSCRIBED` is returned as `NOT_SUBSCRIBED`, and `NOT_SPECIFIED`
