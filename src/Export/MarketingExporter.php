@@ -48,6 +48,8 @@ class MarketingExporter
      * @param  list<string>  $extraProperties
      * @param  null|callable(string $message): void  $progress
      * @return array<string, mixed> the manifest, plus `run_dir`
+     *
+     * @throws \InvalidArgumentException when `filament-hubspot.export.status_api` is not "v4" or "v3"
      */
     public function export(
         string $disk,
