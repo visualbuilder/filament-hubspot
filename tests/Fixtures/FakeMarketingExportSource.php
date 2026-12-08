@@ -25,6 +25,9 @@ class FakeMarketingExportSource implements MarketingExportSource
 
     public ?int $batchRefusedWith = null;
 
+    /** @var list<string> addresses the batch read leaves out of its result */
+    public array $batchOmits = [];
+
     public function subscriptionDefinitions(): array
     {
         return [
@@ -92,7 +95,7 @@ class FakeMarketingExportSource implements MarketingExportSource
         }
 
         $rows = [];
-        foreach ($emails as $email) {
+        foreach (array_diff($emails, $this->batchOmits) as $email) {
             $rows[strtolower(trim($email))] = [
                 'statuses' => [
                     ['id' => '1001', 'name' => null, 'status' => 'SUBSCRIBED', 'legal_basis' => 'CONSENT_WITH_NOTICE', 'legal_basis_explanation' => null, 'source_of_status' => null, 'source' => 'SUBSCRIPTION_PREFERENCES_PAGE', 'timestamp' => '2025-02-20T10:00:00.000Z'],

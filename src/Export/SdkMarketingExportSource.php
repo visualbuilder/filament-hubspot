@@ -192,12 +192,14 @@ class SdkMarketingExportSource implements MarketingExportSource
             throw new RuntimeException('HubSpot v4 status response matched none of the '.count($emails).' inputs.');
         }
 
+        // An input missing from results (or listed only under errors[]) is
+        // unknown, not "no preferences": it gets an error so the importer
+        // never reads its empty status list as consent absent.
         $rows = [];
         foreach ($keys as $key) {
-            $rows[$key] = [
-                'statuses' => isset($byEmail[$key]) ? $this->v4StatusRows((array) ($byEmail[$key]['statuses'] ?? [])) : [],
-                'error' => null,
-            ];
+            $rows[$key] = isset($byEmail[$key])
+                ? ['statuses' => $this->v4StatusRows((array) ($byEmail[$key]['statuses'] ?? [])), 'error' => null]
+                : ['statuses' => [], 'error' => self::ERROR_INVALID_RESPONSE];
         }
 
         return $rows;

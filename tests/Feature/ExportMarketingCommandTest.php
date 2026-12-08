@@ -352,8 +352,47 @@ it('maps a v4 batch response onto status rows by email', function () {
             ['id' => '1001', 'name' => null, 'status' => 'SUBSCRIBED', 'legal_basis' => 'CONSENT_WITH_NOTICE', 'legal_basis_explanation' => 'Form', 'source_of_status' => null, 'source' => 'SUBSCRIPTION_PREFERENCES_PAGE', 'timestamp' => '2025-02-20T10:00:00.000Z'],
             ['id' => '1003', 'name' => null, 'status' => 'NOT_SUBSCRIBED', 'legal_basis' => null, 'legal_basis_explanation' => null, 'source_of_status' => null, 'source' => 'UNSUBSCRIBE_LINK', 'timestamp' => '2025-05-01T08:00:00.000Z'],
         ], 'error' => null],
-        'two@example.test' => ['statuses' => [], 'error' => null],
+        'two@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
     ]);
+});
+
+it('gives an address listed under errors or missing from a v4 response the invalid_response error', function () {
+    $body = json_encode([
+        'status' => 'COMPLETE',
+        'results' => [['subscriberIdString' => 'one@example.test', 'statuses' => []]],
+        'errors' => [['status' => 'error', 'category' => 'VALIDATION_ERROR', 'message' => 'Invalid email', 'context' => ['subscriberIdString' => ['two@example.test']]]],
+    ]);
+
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->andReturn(new Response(200, [], $body));
+
+    expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test', 'two@example.test', 'three@example.test']))->toBe([
+        'one@example.test' => ['statuses' => [], 'error' => null],
+        'two@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
+        'three@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
+    ]);
+});
+
+it('gives every address the invalid_response error when a v4 response has no results', function () {
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->andReturn(new Response(200, [], json_encode(['status' => 'COMPLETE'])));
+
+    expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesBatch(['one@example.test']))->toBe([
+        'one@example.test' => ['statuses' => [], 'error' => 'invalid_response'],
+    ]);
+});
+
+it('writes the invalid_response error for an address the batch source leaves out', function () {
+    $this->source->batchOmits = ['ben@example.test'];
+
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    $rows = collect(hsxReadJsonl(hsxRunDir().'/subscription_statuses.jsonl'))->keyBy('contact_id');
+
+    expect($rows['101']['error'])->toBeNull()
+        ->and($rows['101']['statuses'])->toHaveCount(1)
+        ->and($rows['102']['error'])->toBe('invalid_response')
+        ->and($rows['102']['statuses'])->toBe([]);
 });
 
 it('gives every address in a failed batch the status code', function () {

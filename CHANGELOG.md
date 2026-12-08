@@ -13,6 +13,7 @@ All notable changes to `filament-hubspot` will be documented in this file.
 
 ### Changed
 - When HubSpot refuses the v4 endpoint (HTTP 401 or 403), the export reads every status with v3 for the whole run and prints a warning.
+- An address the v4 response does not answer (missing from `results`, or listed under `errors`) gets the error `invalid_response` (`MarketingExportSource::ERROR_INVALID_RESPONSE`) and an empty status list, so the importer treats its preferences as unknown, not as none.
 
 ## 5.2.0 - 2026-10-15
 

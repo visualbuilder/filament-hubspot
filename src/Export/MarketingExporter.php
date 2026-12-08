@@ -241,7 +241,7 @@ class MarketingExporter
             $results = $this->source->subscriptionStatusesBatch(array_values($chunk));
 
             foreach ($chunk as $contactId => $email) {
-                $result = $results[Str::lower(trim($email))] ?? ['statuses' => [], 'error' => null];
+                $result = $results[Str::lower(trim($email))] ?? ['statuses' => [], 'error' => MarketingExportSource::ERROR_INVALID_RESPONSE];
 
                 yield [
                     'contact_id' => (string) $contactId,
