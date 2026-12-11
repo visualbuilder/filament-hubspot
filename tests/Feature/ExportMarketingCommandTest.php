@@ -599,3 +599,87 @@ it('reads one contact from the v4 single-contact endpoint and maps a refusal', f
 
     expect((new SdkMarketingExportSource($down))->subscriptionStatusesSingle('one@example.test'))->toBe(['statuses' => [], 'error' => '503']);
 });
+
+it('keeps input order in the concurrent read when responses arrive out of order', function () {
+    config()->set('filament-hubspot.export.status_concurrency', 2);
+
+    $subscribed = fn (): Response => new Response(200, [], json_encode(['results' => [['channel' => 'EMAIL', 'subscriptionId' => 1, 'status' => 'SUBSCRIBED']]]));
+    $slow = new GuzzleHttp\Promise\Promise(function () use (&$slow, $subscribed): void {
+        $slow->resolve($subscribed());
+    });
+    $calls = 0;
+    $handler = function (Psr\Http\Message\RequestInterface $request) use (&$slow, &$calls) {
+        $calls++;
+        $body = fn (string $status): Response => new Response(200, [], json_encode(['results' => [['channel' => 'EMAIL', 'subscriptionId' => 1, 'status' => $status]]]));
+
+        if ($calls === 1) {
+            return $slow;
+        }
+
+        if ($calls === 2) {
+            return GuzzleHttp\Promise\Create::promiseFor($body('UNSUBSCRIBED'));
+        }
+
+        return GuzzleHttp\Promise\Create::promiseFor($body('SUBSCRIBED'));
+    };
+
+    $config = new Config;
+    $config->setAccessToken('test-token');
+    $source = new SdkMarketingExportSource(Mockery::mock(Discovery::class), new Client(['handler' => $handler]), $config);
+
+    $rows = $source->subscriptionStatusesSingleMany(['a@example.test', 'b@example.test', 'c@example.test']);
+
+    expect(array_keys($rows))->toBe(['a@example.test', 'b@example.test', 'c@example.test'])
+        ->and($rows['a@example.test']['statuses'][0]['status'])->toBe('SUBSCRIBED')
+        ->and($rows['b@example.test']['statuses'][0]['status'])->toBe('NOT_SUBSCRIBED');
+});
+
+it('gives a concurrent read of a non-JSON body the invalid_response error and refuses on 401', function () {
+    $config = new Config;
+    $config->setAccessToken('test-token');
+
+    $source = new SdkMarketingExportSource(Mockery::mock(Discovery::class), new Client(['handler' => HandlerStack::create(new MockHandler([new Response(200, [], 'not json')]))]), $config);
+
+    expect($source->subscriptionStatusesSingleMany(['a@example.test']))
+        ->toBe(['a@example.test' => ['statuses' => [], 'error' => MarketingExportSource::ERROR_INVALID_RESPONSE]]);
+
+    $refused = new SdkMarketingExportSource(Mockery::mock(Discovery::class), new Client(['handler' => HandlerStack::create(new MockHandler([new Response(401)]))]), $config);
+
+    expect(fn () => $refused->subscriptionStatusesSingleMany(['a@example.test']))->toThrow(StatusApiRefusedException::class, 'HTTP 401');
+});
+
+it('rethrows a connection failure from the concurrent read', function () {
+    $config = new Config;
+    $config->setAccessToken('test-token');
+    $mock = new MockHandler([new GuzzleHttp\Exception\ConnectException('down', new Request('GET', '/x'))]);
+
+    $source = new SdkMarketingExportSource(Mockery::mock(Discovery::class), new Client(['handler' => HandlerStack::create($mock)]), $config);
+
+    expect(fn () => $source->subscriptionStatusesSingleMany(['a@example.test']))->toThrow(GuzzleHttp\Exception\ConnectException::class);
+});
+
+it('reads one by one through the SDK when no HTTP client is given to the concurrent read', function () {
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->twice()->andReturn(new Response(200, [], json_encode(['results' => []])));
+
+    expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesSingleMany(['A@example.test', 'a@example.test', 'b@example.test']))
+        ->toBe([
+            'a@example.test' => ['statuses' => [], 'error' => null],
+            'b@example.test' => ['statuses' => [], 'error' => null],
+        ]);
+});
+
+it('keeps only EMAIL or channel-less SUBSCRIBED and UNSUBSCRIBED statuses from a single read', function () {
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->andReturn(new Response(200, [], json_encode(['results' => [
+        ['channel' => 'EMAIL', 'subscriptionId' => 1, 'status' => 'SUBSCRIBED'],
+        ['subscriptionId' => 2, 'status' => 'UNSUBSCRIBED'],
+        ['channel' => 'SMS', 'subscriptionId' => 3, 'status' => 'SUBSCRIBED'],
+        ['channel' => 'EMAIL', 'subscriptionId' => 4, 'status' => 'NOT_SPECIFIED'],
+    ]])));
+
+    $row = (new SdkMarketingExportSource($hubspot))->subscriptionStatusesSingle('a@example.test');
+
+    expect(array_column($row['statuses'], 'id'))->toBe(['1', '2'])
+        ->and(array_column($row['statuses'], 'status'))->toBe(['SUBSCRIBED', 'NOT_SUBSCRIBED']);
+});
