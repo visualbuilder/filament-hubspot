@@ -2,7 +2,7 @@
 
 All notable changes to `filament-hubspot` will be documented in this file.
 
-## 5.4.0 - Unreleased
+## 5.4.0 - 2026-12-11
 
 ### Added
 - When HubSpot refuses the v4 batch status read (HTTP 401 or 403), the export reads each contact from `GET /communication-preferences/v4/statuses/{email}` (channel EMAIL) and writes the same rows as a batch read, with `source` and `timestamp` (NB-4120). v3 is the last resort, used when the single-contact read is refused as well.
