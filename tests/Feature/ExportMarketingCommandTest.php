@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ClientException;
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\ServerException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
+use GuzzleHttp\Promise\Create;
+use GuzzleHttp\Promise\Promise;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use HubSpot\Client\CommunicationPreferences\Api\StatusApi;
@@ -24,6 +27,7 @@ use HubSpot\Config;
 use HubSpot\Discovery\Discovery;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Storage;
+use Psr\Http\Message\RequestInterface;
 use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
 use Visualbuilder\FilamentHubspot\Export\MarketingExporter;
 use Visualbuilder\FilamentHubspot\Export\SdkMarketingExportSource;
@@ -604,11 +608,11 @@ it('keeps input order in the concurrent read when responses arrive out of order'
     config()->set('filament-hubspot.export.status_concurrency', 2);
 
     $subscribed = fn (): Response => new Response(200, [], json_encode(['results' => [['channel' => 'EMAIL', 'subscriptionId' => 1, 'status' => 'SUBSCRIBED']]]));
-    $slow = new GuzzleHttp\Promise\Promise(function () use (&$slow, $subscribed): void {
+    $slow = new Promise(function () use (&$slow, $subscribed): void {
         $slow->resolve($subscribed());
     });
     $calls = 0;
-    $handler = function (Psr\Http\Message\RequestInterface $request) use (&$slow, &$calls) {
+    $handler = function (RequestInterface $request) use (&$slow, &$calls) {
         $calls++;
         $body = fn (string $status): Response => new Response(200, [], json_encode(['results' => [['channel' => 'EMAIL', 'subscriptionId' => 1, 'status' => $status]]]));
 
@@ -617,10 +621,10 @@ it('keeps input order in the concurrent read when responses arrive out of order'
         }
 
         if ($calls === 2) {
-            return GuzzleHttp\Promise\Create::promiseFor($body('UNSUBSCRIBED'));
+            return Create::promiseFor($body('UNSUBSCRIBED'));
         }
 
-        return GuzzleHttp\Promise\Create::promiseFor($body('SUBSCRIBED'));
+        return Create::promiseFor($body('SUBSCRIBED'));
     };
 
     $config = new Config;
@@ -651,11 +655,11 @@ it('gives a concurrent read of a non-JSON body the invalid_response error and re
 it('rethrows a connection failure from the concurrent read', function () {
     $config = new Config;
     $config->setAccessToken('test-token');
-    $mock = new MockHandler([new GuzzleHttp\Exception\ConnectException('down', new Request('GET', '/x'))]);
+    $mock = new MockHandler([new ConnectException('down', new Request('GET', '/x'))]);
 
     $source = new SdkMarketingExportSource(Mockery::mock(Discovery::class), new Client(['handler' => HandlerStack::create($mock)]), $config);
 
-    expect(fn () => $source->subscriptionStatusesSingleMany(['a@example.test']))->toThrow(GuzzleHttp\Exception\ConnectException::class);
+    expect(fn () => $source->subscriptionStatusesSingleMany(['a@example.test']))->toThrow(ConnectException::class);
 });
 
 it('reads one by one through the SDK when no HTTP client is given to the concurrent read', function () {
