@@ -18,7 +18,7 @@ use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
  * subscription preferences and spam reports) to a filesystem disk.
  *
  * Files are written in a fixed order so a failure while reading the
- * subscription statuses (v4 batches, or v3 one call per address) never loses
+ * subscription statuses (v4 batches, v4 single-contact reads, or v3 one call per address) never loses
  * the bulk data already on the disk. The manifest is written last; a run
  * directory without one is incomplete.
  */
@@ -49,8 +49,8 @@ class MarketingExporter
      * @param  null|callable(string $message): void  $progress
      * @return array<string, mixed> the manifest, plus `run_dir`
      *
-     * @throws \InvalidArgumentException when `filament-hubspot.export.status_api` is not "v4" or "v3"
-     * @throws \RuntimeException when a non-empty v4 status response matches none of the addresses
+     * @throws InvalidArgumentException when `filament-hubspot.export.status_api` is not "v4" or "v3"
+     * @throws RuntimeException when a non-empty v4 status response matches none of the addresses
      */
     public function export(
         string $disk,
@@ -119,23 +119,34 @@ class MarketingExporter
         $files[] = self::FILE_CONTACTS;
         $progressLine($counts['contacts'].' contacts');
 
-        // 5. Subscription statuses: v4 in batches, or v3 one API call per address.
-        //    A v4 refusal (HTTP 401 or 403) re-reads every status with v3; writeJsonl()
-        //    writes nothing until its generator finishes, so no partial file is left.
+        // 5. Subscription statuses: v4 (batch, else one read per contact), or v3 one call per address.
+        //    A v4 refusal (HTTP 401 or 403) moves the whole run to the next reader: batch, then
+        //    single-contact, then v3. writeJsonl() writes nothing until its generator finishes,
+        //    so no partial file is left.
         $preferences = 'skipped';
         $statusApiUsed = $api;
+        $statusApiMode = null;
         $statusApiFallback = null;
         if ($withPreferences) {
             $statusesPath = "{$runDir}/".self::FILE_STATUSES;
 
             if ($api === 'v4') {
                 try {
+                    $statusApiMode = 'batch';
                     $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v4StatusRows($emails, $definitions));
                 } catch (StatusApiRefusedException $e) {
-                    $statusApiUsed = 'v3';
                     $statusApiFallback = 'HTTP '.$e->statusCode;
-                    $progressLine("v4 subscription status API refused ({$statusApiFallback}); reading statuses with v3 for the whole run");
-                    $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v3StatusRows($emails));
+                    $statusApiMode = 'single';
+                    $progressLine("v4 batch subscription status API refused ({$statusApiFallback}); reading statuses one contact at a time with v4 for the whole run");
+
+                    try {
+                        $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v4SingleStatusRows($emails, $definitions));
+                    } catch (StatusApiRefusedException $single) {
+                        $statusApiUsed = 'v3';
+                        $statusApiMode = null;
+                        $progressLine('v4 single-contact status API refused (HTTP '.$single->statusCode.'); reading statuses with v3 for the whole run');
+                        $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v3StatusRows($emails));
+                    }
                 }
             } else {
                 $counts['statuses'] = $this->writeJsonl($filesystem, $disk, $statusesPath, $this->v3StatusRows($emails));
@@ -193,6 +204,7 @@ class MarketingExporter
             'counts' => $counts,
             'preferences' => $preferences,
             'status_api' => $withPreferences ? $statusApiUsed : null,
+            'status_api_mode' => $withPreferences ? $statusApiMode : null,
             'status_api_fallback' => $withPreferences ? $statusApiFallback : null,
             'email_events' => $emailEvents,
             'files' => [...$files, self::FILE_MANIFEST],
@@ -234,25 +246,54 @@ class MarketingExporter
      */
     protected function v4StatusRows(array $emails, array $definitions): Generator
     {
-        $names = array_column($definitions, 'name', 'id');
         $batchSize = max(1, (int) config('filament-hubspot.export.status_batch_size', 100));
 
         foreach (array_chunk($emails, $batchSize, true) as $chunk) {
-            $results = $this->source->subscriptionStatusesBatch(array_values($chunk));
+            yield from $this->namedStatusRows($chunk, $definitions, $this->source->subscriptionStatusesBatch(array_values($chunk)));
+        }
+    }
 
-            foreach ($chunk as $contactId => $email) {
-                $result = $results[Str::lower(trim($email))] ?? ['statuses' => [], 'error' => MarketingExportSource::ERROR_INVALID_RESPONSE];
+    /**
+     * v4 single-contact reads, `status_concurrency` at a time, in pages of
+     * `status_batch_size` addresses; rows in contact order.
+     *
+     * @param  array<string, string>  $emails  contact_id => email
+     * @param  list<array{id: string, name: string}>  $definitions
+     * @return Generator<int, array{contact_id: string, email: string, statuses: list<array<string, mixed>>, error: ?string}>
+     *
+     * @throws StatusApiRefusedException when HubSpot refuses the single-contact endpoint
+     */
+    protected function v4SingleStatusRows(array $emails, array $definitions): Generator
+    {
+        $pageSize = max(1, (int) config('filament-hubspot.export.status_batch_size', 100));
 
-                yield [
-                    'contact_id' => (string) $contactId,
-                    'email' => $email,
-                    'statuses' => array_map(
-                        fn (array $status): array => array_replace($status, ['name' => $names[$status['id']] ?? null]),
-                        $result['statuses'],
-                    ),
-                    'error' => $result['error'],
-                ];
-            }
+        foreach (array_chunk($emails, $pageSize, true) as $chunk) {
+            yield from $this->namedStatusRows($chunk, $definitions, $this->source->subscriptionStatusesSingleMany(array_values($chunk)));
+        }
+    }
+
+    /**
+     * @param  array<string, string>  $chunk  contact_id => email
+     * @param  list<array{id: string, name: string}>  $definitions
+     * @param  array<string, array{statuses: list<array<string, mixed>>, error: ?string}>  $results  keyed by lower-cased email
+     * @return Generator<int, array{contact_id: string, email: string, statuses: list<array<string, mixed>>, error: ?string}>
+     */
+    protected function namedStatusRows(array $chunk, array $definitions, array $results): Generator
+    {
+        $names = array_column($definitions, 'name', 'id');
+
+        foreach ($chunk as $contactId => $email) {
+            $result = $results[Str::lower(trim($email))] ?? ['statuses' => [], 'error' => MarketingExportSource::ERROR_INVALID_RESPONSE];
+
+            yield [
+                'contact_id' => (string) $contactId,
+                'email' => $email,
+                'statuses' => array_map(
+                    fn (array $status): array => array_replace($status, ['name' => $names[$status['id']] ?? null]),
+                    $result['statuses'],
+                ),
+                'error' => $result['error'],
+            ];
         }
     }
 

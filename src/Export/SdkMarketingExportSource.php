@@ -5,8 +5,12 @@ declare(strict_types=1);
 namespace Visualbuilder\FilamentHubspot\Export;
 
 use DateTimeInterface;
+use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ClientException;
+use GuzzleHttp\Exception\RequestException;
 use GuzzleHttp\Exception\ServerException;
+use GuzzleHttp\Pool;
+use GuzzleHttp\Psr7\Request as Psr7Request;
 use HubSpot\Client\CommunicationPreferences\ApiException as CommunicationPreferencesApiException;
 use HubSpot\Client\CommunicationPreferences\Model\PublicSubscriptionStatus;
 use HubSpot\Client\CommunicationPreferences\Model\SubscriptionDefinition;
@@ -14,23 +18,36 @@ use HubSpot\Client\Crm\Contacts\Model\SimplePublicObjectWithAssociations;
 use HubSpot\Client\Crm\Lists\Model\JoinTimeAndRecordId;
 use HubSpot\Client\Crm\Lists\Model\ListSearchRequest;
 use HubSpot\Client\Crm\Lists\Model\PublicObjectListSearchResult;
+use HubSpot\Config;
 use HubSpot\Discovery\Discovery;
+use HubSpot\Http\Request as HubspotRequest;
 use Illuminate\Support\Str;
+use Psr\Http\Message\ResponseInterface;
 use RuntimeException;
+use Throwable;
 use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
 
 /**
  * MarketingExportSource backed by the hubspot/api-client SDK.
  *
  * Rate limits are handled by the retry middleware HubspotApiServiceProvider
- * registers on the Guzzle client, so this class does no throttling itself.
+ * registers on the Guzzle client. Single-contact status reads cap in-flight
+ * requests at `export.status_concurrency`.
  */
 class SdkMarketingExportSource implements MarketingExportSource
 {
     /** HubSpot object type id for contacts. */
     public const CONTACT_OBJECT_TYPE_ID = '0-1';
 
-    public function __construct(protected Discovery $hubspot) {}
+    /**
+     * @param  ClientInterface|null  $http  the Guzzle client behind $hubspot, for concurrent single-contact reads
+     * @param  Config|null  $config  the SDK config behind $hubspot, for the token and base URL
+     */
+    public function __construct(
+        protected Discovery $hubspot,
+        protected ?ClientInterface $http = null,
+        protected ?Config $config = null,
+    ) {}
 
     public function subscriptionDefinitions(): array
     {
@@ -203,6 +220,111 @@ class SdkMarketingExportSource implements MarketingExportSource
         }
 
         return $rows;
+    }
+
+    public function subscriptionStatusesSingle(string $email): array
+    {
+        $key = Str::lower(trim($email));
+
+        try {
+            $response = $this->hubspot->apiRequest($this->singleRequestOptions($key));
+        } catch (ClientException|ServerException $e) {
+            $code = $e->getResponse()->getStatusCode();
+
+            if ($code === 401 || $code === 403) {
+                throw new StatusApiRefusedException($code);
+            }
+
+            return ['statuses' => [], 'error' => (string) $code];
+        }
+
+        return $this->singleResponseRow($response);
+    }
+
+    public function subscriptionStatusesSingleMany(array $emails): array
+    {
+        $keys = array_values(array_unique(array_map(
+            fn (string $email): string => Str::lower(trim($email)),
+            $emails,
+        )));
+
+        if ($this->http === null || $this->config === null) {
+            return collect($keys)->mapWithKeys(fn (string $key): array => [$key => $this->subscriptionStatusesSingle($key)])->all();
+        }
+
+        $requests = function () use ($keys) {
+            foreach ($keys as $key) {
+                $request = new HubspotRequest($this->config, $this->singleRequestOptions($key));
+
+                yield $key => new Psr7Request($request->getMethod(), $request->getUrl(), $request->getOptionsForSending()['headers'] ?? []);
+            }
+        };
+
+        $results = [];
+        $refusedWith = null;
+
+        $pool = new Pool($this->http, $requests(), [
+            'concurrency' => max(1, (int) config('filament-hubspot.export.status_concurrency', 5)),
+            'fulfilled' => function (ResponseInterface $response, string $key) use (&$results, &$refusedWith): void {
+                $code = $response->getStatusCode();
+
+                if ($code === 401 || $code === 403) {
+                    $refusedWith ??= $code;
+                } elseif ($code >= 400) {
+                    $results[$key] = ['statuses' => [], 'error' => (string) $code];
+                } else {
+                    $results[$key] = $this->singleResponseRow($response);
+                }
+            },
+            'rejected' => function (mixed $reason, string $key) use (&$results, &$refusedWith): void {
+                $code = $reason instanceof RequestException ? $reason->getResponse()?->getStatusCode() : null;
+
+                if ($code === 401 || $code === 403) {
+                    $refusedWith ??= $code;
+                } elseif ($code !== null) {
+                    $results[$key] = ['statuses' => [], 'error' => (string) $code];
+                } else {
+                    throw $reason instanceof Throwable ? $reason : new RuntimeException('HubSpot v4 status read failed.');
+                }
+            },
+        ]);
+
+        $pool->promise()->wait();
+
+        if ($refusedWith !== null) {
+            throw new StatusApiRefusedException($refusedWith);
+        }
+
+        // Rows follow the order of the inputs, whatever order the responses arrived in.
+        return collect($keys)->mapWithKeys(fn (string $key): array => [
+            $key => $results[$key] ?? ['statuses' => [], 'error' => self::ERROR_INVALID_RESPONSE],
+        ])->all();
+    }
+
+    /**
+     * @return array{method: string, path: string, qs: array<string, string>}
+     */
+    protected function singleRequestOptions(string $email): array
+    {
+        return [
+            'method' => 'GET',
+            'path' => '/communication-preferences/v4/statuses/'.rawurlencode($email),
+            'qs' => ['channel' => 'EMAIL'],
+        ];
+    }
+
+    /**
+     * @return array{statuses: list<array<string, mixed>>, error: ?string}
+     */
+    protected function singleResponseRow(ResponseInterface $response): array
+    {
+        $decoded = json_decode((string) $response->getBody(), true);
+
+        if (! is_array($decoded)) {
+            return ['statuses' => [], 'error' => self::ERROR_INVALID_RESPONSE];
+        }
+
+        return ['statuses' => $this->v4StatusRows((array) ($decoded['results'] ?? [])), 'error' => null];
     }
 
     /**

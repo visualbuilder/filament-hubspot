@@ -137,9 +137,12 @@ return [
             'hs_email_optout', 'hs_email_hard_bounce_reason_enum',
             'company', 'jobtitle', 'hs_analytics_source_data_1',
         ],
-        // v4: batch reads with per-preference dates; v3: one getEmailStatus call per address and no dates.
+        // v4: batch reads with per-preference dates, or one read per contact when HubSpot refuses the batch API;
+        // v3: one getEmailStatus call per address and no dates.
         'status_api'        => env('HUBSPOT_EXPORT_STATUS_API', 'v4'),
         'status_batch_size' => 100,
+        // Single-contact reads in flight at once; HubSpot allows about 19 requests per second.
+        'status_concurrency' => 5,
     ],
 
 ];
