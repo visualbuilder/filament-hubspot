@@ -18,7 +18,7 @@ use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
  * subscription preferences and spam reports) to a filesystem disk.
  *
  * Files are written in a fixed order so a failure while reading the
- * subscription statuses (v4 batches, or v3 one call per address) never loses
+ * subscription statuses (v4 batches, v4 single-contact reads, or v3 one call per address) never loses
  * the bulk data already on the disk. The manifest is written last; a run
  * directory without one is incomplete.
  */

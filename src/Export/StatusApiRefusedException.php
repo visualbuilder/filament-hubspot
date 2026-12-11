@@ -6,7 +6,7 @@ namespace Visualbuilder\FilamentHubspot\Export;
 
 use RuntimeException;
 
-/** HubSpot refused the v4 subscription status endpoint (HTTP 401 or 403); the exporter falls back to v3. */
+/** HubSpot refused a v4 status endpoint (HTTP 401 or 403, batch or single-contact read); the exporter moves to the next reader. */
 final class StatusApiRefusedException extends RuntimeException
 {
     public function __construct(public readonly int $statusCode)

@@ -31,7 +31,8 @@ use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
  * MarketingExportSource backed by the hubspot/api-client SDK.
  *
  * Rate limits are handled by the retry middleware HubspotApiServiceProvider
- * registers on the Guzzle client, so this class does no throttling itself.
+ * registers on the Guzzle client. Single-contact status reads cap in-flight
+ * requests at `export.status_concurrency`.
  */
 class SdkMarketingExportSource implements MarketingExportSource
 {

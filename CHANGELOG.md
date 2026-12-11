@@ -7,7 +7,7 @@ All notable changes to `filament-hubspot` will be documented in this file.
 ### Added
 - When HubSpot refuses the v4 batch status read (HTTP 401 or 403), the export reads each contact from `GET /communication-preferences/v4/statuses/{email}` (channel EMAIL) and writes the same rows as a batch read, with `source` and `timestamp` (NB-4120). v3 is the last resort, used when the single-contact read is refused as well.
 - Single-contact reads run `export.status_concurrency` at a time (default 5) through the package's Guzzle client, so the retry middleware still handles rate limits. Rows keep contact order.
-- New contract methods `MarketingExportSource::subscriptionStatusesSingle()` and `subscriptionStatusesSingleMany()`. Custom sources must implement them.
+- New contract methods `MarketingExportSource::subscriptionStatusesSingle()` and `subscriptionStatusesSingleMany()`. `MarketingExportSource` gains these two methods, so a third-party implementer must add them.
 - The manifest records `status_api_mode`: `batch` or `single`; null for v3 or when preferences are skipped. `status_api` stays `v4` for a single-contact run, and `status_api_fallback` keeps the batch refusal code.
 
 ### Changed
