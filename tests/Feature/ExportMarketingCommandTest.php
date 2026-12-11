@@ -2,8 +2,12 @@
 
 declare(strict_types=1);
 
+use GuzzleHttp\Client;
 use GuzzleHttp\Exception\ClientException;
 use GuzzleHttp\Exception\ServerException;
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\HandlerStack;
+use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use HubSpot\Client\CommunicationPreferences\Api\StatusApi;
@@ -16,6 +20,7 @@ use HubSpot\Client\Crm\Contacts\Model\SimplePublicObjectWithAssociations;
 use HubSpot\Client\Crm\Lists\Api\ListsApi;
 use HubSpot\Client\Crm\Lists\Model\ListSearchResponse;
 use HubSpot\Client\Crm\Lists\Model\PublicObjectListSearchResult;
+use HubSpot\Config;
 use HubSpot\Discovery\Discovery;
 use Illuminate\Contracts\Filesystem\Filesystem;
 use Illuminate\Support\Facades\Storage;
@@ -432,11 +437,36 @@ it('stops when a v4 response matches none of the addresses', function () {
         ->toThrow(RuntimeException::class, 'matched none of the 1 inputs');
 });
 
-it('falls back to v3 for the whole run when v4 is refused', function () {
+it('reads each contact from the v4 single-contact endpoint when the batch API is refused', function () {
     $this->source->batchRefusedWith = 403;
 
     $this->artisan('hubspot:export-marketing')
-        ->expectsOutputToContain('reading statuses with v3 for the whole run')
+        ->expectsOutputToContain('reading statuses one contact at a time with v4 for the whole run')
+        ->expectsOutputToContain('v4 batch subscription status API refused (HTTP 403); statuses were read one contact at a time with v4')
+        ->assertSuccessful();
+
+    $dir = hsxRunDir();
+    $manifest = hsxReadJson("{$dir}/manifest.json");
+    $rows = hsxReadJsonl("{$dir}/subscription_statuses.jsonl");
+
+    expect($this->source->batchCalls)->toBe([['anna@example.test', 'ben@example.test']])
+        ->and($this->source->singleCalls)->toBe([['anna@example.test', 'ben@example.test']])
+        ->and($manifest['status_api'])->toBe('v4')
+        ->and($manifest['status_api_mode'])->toBe('single')
+        ->and($manifest['status_api_fallback'])->toBe('HTTP 403')
+        ->and($manifest['counts']['statuses'])->toBe(2)
+        ->and(array_column($rows, 'contact_id'))->toBe(['101', '102'])
+        ->and($rows[0]['statuses'][0]['name'])->toBe('Marketing Information')
+        ->and($rows[0]['statuses'][0]['source'])->toBe('SUBSCRIPTION_PREFERENCES_PAGE')
+        ->and($rows[0]['statuses'][0]['timestamp'])->toBe('2025-03-05T09:00:00.000Z');
+});
+
+it('falls back to v3 for the whole run when the batch and single-contact APIs are both refused', function () {
+    $this->source->batchRefusedWith = 403;
+    $this->source->singleRefusedWith = 401;
+
+    $this->artisan('hubspot:export-marketing')
+        ->expectsOutputToContain('v4 single-contact status API refused (HTTP 401); reading statuses with v3 for the whole run')
         ->expectsOutputToContain('v4 subscription status API refused (HTTP 403); statuses were read with v3')
         ->assertSuccessful();
 
@@ -444,11 +474,128 @@ it('falls back to v3 for the whole run when v4 is refused', function () {
     $manifest = hsxReadJson("{$dir}/manifest.json");
     $status = hsxReadJsonl("{$dir}/subscription_statuses.jsonl")[0]['statuses'][0];
 
-    expect($this->source->batchCalls)->toBe([['anna@example.test', 'ben@example.test']])
-        ->and($manifest['status_api'])->toBe('v3')
+    expect($manifest['status_api'])->toBe('v3')
+        ->and($manifest['status_api_mode'])->toBeNull()
         ->and($manifest['status_api_fallback'])->toBe('HTTP 403')
         ->and($manifest['counts']['statuses'])->toBe(2)
         ->and($status['legal_basis'])->toBe('LEGITIMATE_INTEREST_CLIENT')
-        ->and($status['source'])->toBeNull()
         ->and($status['timestamp'])->toBeNull();
+});
+
+it('writes the error on the row of a contact whose single read fails and finishes the export', function () {
+    $this->source->batchRefusedWith = 403;
+    $this->source->singleErrors = ['ben@example.test' => 500];
+
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    $rows = collect(hsxReadJsonl(hsxRunDir().'/subscription_statuses.jsonl'))->keyBy('contact_id');
+
+    expect($rows['101']['error'])->toBeNull()
+        ->and($rows['101']['statuses'])->toHaveCount(1)
+        ->and($rows['102']['error'])->toBe('500')
+        ->and($rows['102']['statuses'])->toBe([]);
+});
+
+it('writes an empty status list and no error for a contact with no recorded choice', function () {
+    $this->source->batchRefusedWith = 403;
+    $this->source->singleNoChoice = ['ben@example.test'];
+
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    $rows = collect(hsxReadJsonl(hsxRunDir().'/subscription_statuses.jsonl'))->keyBy('contact_id');
+
+    expect($rows['102']['statuses'])->toBe([])
+        ->and($rows['102']['error'])->toBeNull();
+});
+
+it('records the batch mode and makes no single reads when the batch API is accepted', function () {
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    $manifest = hsxReadJson(hsxRunDir().'/manifest.json');
+
+    expect($this->source->singleCalls)->toBe([])
+        ->and($manifest['status_api'])->toBe('v4')
+        ->and($manifest['status_api_mode'])->toBe('batch');
+});
+
+it('records no status_api_mode when status_api is v3', function () {
+    config()->set('filament-hubspot.export.status_api', 'v3');
+    $this->artisan('hubspot:export-marketing')->assertSuccessful();
+
+    expect(hsxReadJson(hsxRunDir().'/manifest.json')['status_api_mode'])->toBeNull();
+});
+
+it('reads single contacts concurrently through the SDK client and keeps input order', function () {
+    config()->set('filament-hubspot.export.status_concurrency', 2);
+
+    $body = fn (string $status): string => json_encode(['results' => [
+        ['channel' => 'EMAIL', 'subscriptionId' => 1001, 'status' => $status, 'source' => 'FORM', 'legalBasis' => 'CONSENT_WITH_NOTICE', 'legalBasisExplanation' => null, 'timestamp' => '2025-02-20T10:00:00.000Z'],
+        ['channel' => 'EMAIL', 'subscriptionId' => 1004, 'status' => 'NOT_SPECIFIED'],
+    ]]);
+
+    $seen = [];
+    $mock = new MockHandler([
+        new Response(200, [], $body('SUBSCRIBED')),
+        new Response(200, [], $body('UNSUBSCRIBED')),
+        new Response(200, [], json_encode(['results' => []])),
+        new Response(500),
+    ]);
+    $stack = HandlerStack::create($mock);
+    $stack->push(Middleware::mapRequest(function ($request) use (&$seen) {
+        $seen[] = [(string) $request->getUri(), $request->getHeaderLine('Authorization')];
+
+        return $request;
+    }));
+
+    $config = new Config;
+    $config->setAccessToken('test-token');
+
+    $source = new SdkMarketingExportSource(Mockery::mock(Discovery::class), new Client(['handler' => $stack, 'http_errors' => true]), $config);
+
+    $rows = $source->subscriptionStatusesSingleMany(['a@example.test', 'B@example.test', 'c@example.test', 'd@example.test']);
+
+    expect(array_keys($rows))->toBe(['a@example.test', 'b@example.test', 'c@example.test', 'd@example.test'])
+        ->and($rows['a@example.test']['statuses'])->toHaveCount(1)
+        ->and($rows['a@example.test']['statuses'][0]['status'])->toBe('SUBSCRIBED')
+        ->and($rows['b@example.test']['statuses'][0]['status'])->toBe('NOT_SUBSCRIBED')
+        ->and($rows['c@example.test'])->toBe(['statuses' => [], 'error' => null])
+        ->and($rows['d@example.test'])->toBe(['statuses' => [], 'error' => '500'])
+        ->and($seen[0])->toBe(['https://api.hubapi.com/communication-preferences/v4/statuses/a%40example.test?channel=EMAIL', 'Bearer test-token']);
+});
+
+it('raises StatusApiRefusedException when a concurrent single read is refused', function () {
+    $mock = new MockHandler([new Response(200, [], json_encode(['results' => []])), new Response(403)]);
+    $config = new Config;
+    $config->setAccessToken('test-token');
+
+    $source = new SdkMarketingExportSource(Mockery::mock(Discovery::class), new Client(['handler' => HandlerStack::create($mock)]), $config);
+
+    expect(fn () => $source->subscriptionStatusesSingleMany(['a@example.test', 'b@example.test']))
+        ->toThrow(StatusApiRefusedException::class, 'HTTP 403');
+});
+
+it('reads one contact from the v4 single-contact endpoint and maps a refusal', function () {
+    $hubspot = Mockery::mock(Discovery::class);
+    $hubspot->shouldReceive('apiRequest')->once()->with(Mockery::on(fn (array $o): bool => $o['method'] === 'GET'
+        && $o['path'] === '/communication-preferences/v4/statuses/one%40example.test'
+        && $o['qs'] === ['channel' => 'EMAIL']))
+        ->andReturn(new Response(200, [], json_encode(['results' => [
+            ['channel' => 'EMAIL', 'subscriptionId' => 1003, 'status' => 'UNSUBSCRIBED', 'source' => 'UNSUBSCRIBE_LINK', 'legalBasis' => null, 'legalBasisExplanation' => null, 'timestamp' => '2025-05-01T08:00:00.000Z'],
+        ]])));
+
+    expect((new SdkMarketingExportSource($hubspot))->subscriptionStatusesSingle('One@example.test'))->toBe([
+        'statuses' => [['id' => '1003', 'name' => null, 'status' => 'NOT_SUBSCRIBED', 'legal_basis' => null, 'legal_basis_explanation' => null, 'source_of_status' => null, 'source' => 'UNSUBSCRIBE_LINK', 'timestamp' => '2025-05-01T08:00:00.000Z']],
+        'error' => null,
+    ]);
+
+    $refused = Mockery::mock(Discovery::class);
+    $refused->shouldReceive('apiRequest')->once()->andThrow(new ClientException('refused', new Request('GET', '/x'), new Response(403)));
+
+    expect(fn () => (new SdkMarketingExportSource($refused))->subscriptionStatusesSingle('one@example.test'))
+        ->toThrow(StatusApiRefusedException::class);
+
+    $down = Mockery::mock(Discovery::class);
+    $down->shouldReceive('apiRequest')->once()->andThrow(new ServerException('down', new Request('GET', '/x'), new Response(503)));
+
+    expect((new SdkMarketingExportSource($down))->subscriptionStatusesSingle('one@example.test'))->toBe(['statuses' => [], 'error' => '503']);
 });

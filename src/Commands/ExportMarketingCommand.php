@@ -52,7 +52,9 @@ class ExportMarketingCommand extends Command
             $this->warn('Spam-report events endpoint unavailable; complaints will import as unsubscribes via hs_email_optout');
         }
 
-        if (($manifest['status_api_fallback'] ?? null) !== null) {
+        if (($manifest['status_api_fallback'] ?? null) !== null && ($manifest['status_api_mode'] ?? null) === 'single') {
+            $this->warn("v4 batch subscription status API refused ({$manifest['status_api_fallback']}); statuses were read one contact at a time with v4");
+        } elseif (($manifest['status_api_fallback'] ?? null) !== null) {
             $this->warn("v4 subscription status API refused ({$manifest['status_api_fallback']}); statuses were read with v3, so they carry no per-preference dates");
         }
 

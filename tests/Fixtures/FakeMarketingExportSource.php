@@ -28,6 +28,17 @@ class FakeMarketingExportSource implements MarketingExportSource
     /** @var list<string> addresses the batch read leaves out of its result */
     public array $batchOmits = [];
 
+    /** @var list<list<string>> */
+    public array $singleCalls = [];
+
+    public ?int $singleRefusedWith = null;
+
+    /** @var array<string, int> lower-cased address => HTTP code the single read fails with */
+    public array $singleErrors = [];
+
+    /** @var list<string> addresses with no recorded choice */
+    public array $singleNoChoice = [];
+
     public function subscriptionDefinitions(): array
     {
         return [
@@ -102,6 +113,38 @@ class FakeMarketingExportSource implements MarketingExportSource
                 ],
                 'error' => null,
             ];
+        }
+
+        return $rows;
+    }
+
+    public function subscriptionStatusesSingle(string $email): array
+    {
+        return $this->subscriptionStatusesSingleMany([$email])[strtolower(trim($email))];
+    }
+
+    public function subscriptionStatusesSingleMany(array $emails): array
+    {
+        $this->singleCalls[] = $emails;
+
+        if ($this->singleRefusedWith !== null) {
+            throw new StatusApiRefusedException($this->singleRefusedWith);
+        }
+
+        $rows = [];
+        foreach ($emails as $email) {
+            $key = strtolower(trim($email));
+
+            $rows[$key] = match (true) {
+                isset($this->singleErrors[$key]) => ['statuses' => [], 'error' => (string) $this->singleErrors[$key]],
+                in_array($email, $this->singleNoChoice, true) => ['statuses' => [], 'error' => null],
+                default => [
+                    'statuses' => [
+                        ['id' => '1001', 'name' => null, 'status' => 'SUBSCRIBED', 'legal_basis' => 'CONSENT_WITH_NOTICE', 'legal_basis_explanation' => null, 'source_of_status' => null, 'source' => 'SUBSCRIPTION_PREFERENCES_PAGE', 'timestamp' => '2025-03-05T09:00:00.000Z'],
+                    ],
+                    'error' => null,
+                ],
+            };
         }
 
         return $rows;

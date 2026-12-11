@@ -75,6 +75,32 @@ interface MarketingExportSource
     public function subscriptionStatusesBatch(array $emails): array;
 
     /**
+     * v4 single-contact read (`GET /communication-preferences/v4/statuses/{email}`,
+     * channel EMAIL), in the same row shape as the batch read. A contact with no
+     * recorded choice gets an empty status list and no error. An HTTP 4xx or 5xx
+     * response other than 401 or 403 is reported in `error` (the status code as a
+     * string); a transport error (no response) is rethrown.
+     *
+     * @return array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>, error: ?string}
+     *
+     * @throws StatusApiRefusedException when HubSpot refuses the endpoint (HTTP 401 or 403)
+     */
+    public function subscriptionStatusesSingle(string $email): array;
+
+    /**
+     * v4 single-contact reads for several addresses at once, up to
+     * `filament-hubspot.export.status_concurrency` in flight. Keys are the
+     * inputs lower-cased and trimmed; each value is what
+     * `subscriptionStatusesSingle()` returns for that address.
+     *
+     * @param  list<string>  $emails
+     * @return array<string, array{statuses: list<array{id: string, name: ?string, status: string, legal_basis: ?string, legal_basis_explanation: ?string, source_of_status: ?string, source: ?string, timestamp: ?string}>, error: ?string}>
+     *
+     * @throws StatusApiRefusedException when HubSpot refuses the endpoint (HTTP 401 or 403)
+     */
+    public function subscriptionStatusesSingleMany(array $emails): array;
+
+    /**
      * Raw SPAMREPORT email events. Null means the endpoint is unavailable
      * for this account, which the exporter records in the manifest.
      *
