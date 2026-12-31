@@ -21,7 +21,7 @@ class HubspotApiServiceProvider extends ServiceProvider
     /** Container key for the Guzzle client (with retry middleware) behind the Discovery singleton. */
     public const HTTP_CLIENT = 'filament-hubspot.http-client';
 
-    /** Longest wait in seconds before one 429 retry when the config sets no max_delay. */
+    /** Longest wait in seconds before one 429 retry when the config sets no positive max_delay (missing, empty, zero or negative). */
     public const DEFAULT_MAX_RETRY_DELAY = 60;
 
     public function register(): void
