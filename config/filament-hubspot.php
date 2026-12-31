@@ -51,7 +51,10 @@ return [
     */
     'retry'             => [
         'constant_delay'    => env('HUBSPOT_CONSTANT_DELAY', false),
-        'exponential_delay' => env('HUBSPOT_EXPONENTIAL_DELAY', 2000), // milliseconds
+        // Base of the back-off on 429: retry n waits base^(n-1) seconds, so 2 gives 1, 2, 4, 8, 16. false turns it off.
+        'exponential_delay' => env('HUBSPOT_EXPONENTIAL_DELAY', 2),
+        // Longest wait in seconds before one retry, also when HubSpot sends a longer Retry-After.
+        'max_delay'         => env('HUBSPOT_MAX_RETRY_DELAY', 60),
     ],
 
     /*

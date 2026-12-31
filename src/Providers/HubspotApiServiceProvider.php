@@ -14,11 +14,15 @@ use HubSpot\RetryMiddlewareFactory;
 use Illuminate\Support\ServiceProvider;
 use Visualbuilder\FilamentHubspot\Contracts\MarketingExportSource;
 use Visualbuilder\FilamentHubspot\Export\SdkMarketingExportSource;
+use Visualbuilder\FilamentHubspot\Http\RetryDelay;
 
 class HubspotApiServiceProvider extends ServiceProvider
 {
     /** Container key for the Guzzle client (with retry middleware) behind the Discovery singleton. */
     public const HTTP_CLIENT = 'filament-hubspot.http-client';
+
+    /** Longest wait in seconds before one 429 retry when the config sets no max_delay. */
+    public const DEFAULT_MAX_RETRY_DELAY = 60;
 
     public function register(): void
     {
@@ -38,11 +42,23 @@ class HubspotApiServiceProvider extends ServiceProvider
 
     protected function createHttpClient(): Client
     {
-        $handlerStack = HandlerStack::create();
+        return new Client(array_merge(
+            config('hubspot.client_options'),
+            ['handler' => self::retryHandlerStack(config('hubspot.retry'))]
+        ));
+    }
 
-        $retryConfig = config('hubspot.retry');
+    /**
+     * Build the handler stack with HubSpot's 429 retry middleware.
+     *
+     * @param  array{constant_delay?: mixed, exponential_delay?: mixed, max_delay?: mixed}  $retryConfig
+     * @param  callable|null  $handler  Base handler; null picks Guzzle's default.
+     */
+    public static function retryHandlerStack(array $retryConfig, ?callable $handler = null): HandlerStack
+    {
+        $handlerStack = HandlerStack::create($handler);
 
-        if ($retryConfig['constant_delay']) {
+        if ($retryConfig['constant_delay'] ?? false) {
             $handlerStack->push(
                 RetryMiddlewareFactory::createRateLimitMiddleware(
                     Delay::getConstantDelayFunction()
@@ -50,18 +66,21 @@ class HubspotApiServiceProvider extends ServiceProvider
             );
         }
 
-        if ($retryConfig['exponential_delay']) {
+        if ($retryConfig['exponential_delay'] ?? false) {
+            // An empty or zero cap would turn the wait off, so it falls back to the default.
+            $max = (int) ($retryConfig['max_delay'] ?? 0);
+
             $handlerStack->push(
                 RetryMiddlewareFactory::createRateLimitMiddleware(
-                    Delay::getExponentialDelayFunction((int) $retryConfig['exponential_delay'])
+                    new RetryDelay(
+                        (int) $retryConfig['exponential_delay'],
+                        $max > 0 ? $max : self::DEFAULT_MAX_RETRY_DELAY,
+                    )
                 )
             );
         }
 
-        return new Client(array_merge(
-            config('hubspot.client_options'),
-            ['handler' => $handlerStack]
-        ));
+        return $handlerStack;
     }
 
     protected function createHubspotConfig(): Config
