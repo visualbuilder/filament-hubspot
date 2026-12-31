@@ -120,3 +120,45 @@ it('builds the shared HubSpot client from the package config with the capped bac
     expect(config('hubspot.retry'))->toBe(['constant_delay' => false, 'exponential_delay' => 2, 'max_delay' => 60])
         ->and(app(HubspotApiServiceProvider::HTTP_CLIENT))->toBeInstanceOf(Client::class);
 });
+
+it('waits a constant 10 seconds per 429 retry when only constant_delay is on', function () {
+    $result = hsrSend(
+        ['constant_delay' => true, 'exponential_delay' => false, 'max_delay' => 60],
+        [new Response(429), new Response(429), new Response(200)],
+    );
+
+    expect($result['delays'])->toBe([null, 10000, 10000])
+        ->and($result['status'])->toBe(200);
+});
+
+it('adds no retry middleware when the retry config has no keys', function () {
+    $result = hsrSend([], [new Response(429)]);
+
+    expect($result['delays'])->toBe([null])
+        ->and($result['status'])->toBe(429);
+});
+
+it('uses the 60 second cap when max_delay is missing from the config', function () {
+    $result = hsrSend(
+        ['exponential_delay' => 2000],
+        array_fill(0, 6, new Response(429)),
+    );
+
+    expect($result['delays'])->toBe([null, 1000, 60000, 60000, 60000, 60000]);
+});
+
+it('does not retry a response that is not a 429', function () {
+    $result = hsrSend(
+        ['constant_delay' => false, 'exponential_delay' => 2, 'max_delay' => 60],
+        [new Response(500), new Response(200)],
+    );
+
+    expect($result['delays'])->toBe([null])
+        ->and($result['status'])->toBe(500);
+});
+
+it('retries at once when Retry-After is 0 and ignores a blank or negative value', function () {
+    expect((new RetryDelay(2, 60))(3, new Response(429, ['Retry-After' => '0'])))->toBe(0)
+        ->and((new RetryDelay(2, 60))(3, new Response(429, ['Retry-After' => '  '])))->toBe(4000)
+        ->and((new RetryDelay(2, 60))(3, new Response(429, ['Retry-After' => '-5'])))->toBe(4000);
+});
