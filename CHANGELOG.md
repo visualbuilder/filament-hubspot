@@ -2,6 +2,15 @@
 
 All notable changes to `filament-hubspot` will be documented in this file.
 
+## 5.5.0 - Unreleased
+
+### Fixed
+- The 429 back-off used `exponential_delay` as the base of a power while its default (2000) and comment treated it as milliseconds, so the second retry waited 4,000,000 seconds. The default is now 2: retry n waits 2^(n-1) seconds (1, 2, 4, 8, 16). An app that sets `HUBSPOT_EXPONENTIAL_DELAY` must set it to a small base such as 2.
+
+### Added
+- The retry honours HubSpot's `Retry-After` header (seconds or HTTP-date) and caps every wait at `retry.max_delay` seconds (env `HUBSPOT_MAX_RETRY_DELAY`, default 60). A negative wait becomes 0, and an empty or zero cap uses 60.
+- `HubspotApiServiceProvider::retryHandlerStack()` builds the Guzzle handler stack with the retry middleware.
+
 ## 5.4.0 - 2026-12-11
 
 ### Added
